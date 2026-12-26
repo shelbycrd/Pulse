@@ -1,5 +1,5 @@
 //! Sample hardware independently of the UI. Rate counters warm up before display.
-use super::{battery, cpu_times, dxgi, memory, pdh::{Counter,Query}};
+use super::{battery, cpu_times, dxgi, gpu_perf, memory, pdh::{Counter,Query}};
 use crate::{CpuTimes, cpu_usage, telemetry::{adapter_id,gpu_utilization,Gpu,Snapshot}};
 use std::{collections::BTreeMap, time::{Duration,Instant}};
 
@@ -8,6 +8,20 @@ extern "system" {
     fn GetTickCount64()->u64;
     fn GetWindowsDirectoryW(buffer:*mut u16,size:u32)->u32;
     fn GetDiskFreeSpaceExW(path:*const u16,available:*mut u64,total:*mut u64,free:*mut u64)->i32;
+    fn GetActiveProcessorCount(group:u16)->u32;
+}
+#[repr(C)]#[derive(Clone,Copy,Default)]
+struct ProcessorPowerInformation{number:u32,max_mhz:u32,current_mhz:u32,mhz_limit:u32,max_idle_state:u32,current_idle_state:u32}
+#[link(name="powrprof")]
+extern "system"{fn CallNtPowerInformation(level:u32,input:*const std::ffi::c_void,input_len:u32,output:*mut std::ffi::c_void,output_len:u32)->i32;}
+fn native_frequency()->Option<f64>{
+    let count=unsafe{GetActiveProcessorCount(0xffff)} as usize;if count==0||count>4096{return None;}
+    let mut values=vec![ProcessorPowerInformation::default();count];
+    let size=(count*std::mem::size_of::<ProcessorPowerInformation>()) as u32;
+    if unsafe{CallNtPowerInformation(11,std::ptr::null(),0,values.as_mut_ptr().cast(),size)}!=0{return None;}
+    let mut sum=0u64;let mut valid=0u32;
+    for p in values{if (1..=20_000).contains(&p.current_mhz){sum+=u64::from(p.current_mhz);valid+=1;}}
+    (valid!=0).then(||sum as f64/f64::from(valid))
 }
 
 #[derive(Default)]
@@ -51,27 +65,34 @@ fn disk_space()->Option<(u64,u64)>{
 pub struct Monitor {
     query:Option<Query>,counters:Counters,cpu:Option<CpuTimes>,
     adapters:Vec<Gpu>,snapshot:Snapshot,last_slow:Option<Instant>,last_battery:Option<Instant>,
-    pdh_warm:bool,
+    pdh_warm:bool,last_adapters:Option<Instant>,last_gpu_perf:Option<Instant>,last_frequency:Option<Instant>,fallback_mhz:Option<f64>,
 }
 impl Monitor {
     pub fn new()->Self{
         let query=Query::new();
         let counters=query.as_ref().map(Counters::new).unwrap_or_default();
         Self{query,counters,cpu:None,adapters:dxgi::adapters(),snapshot:Snapshot::default(),
-            last_slow:None,last_battery:None,pdh_warm:false}
+            last_slow:None,last_battery:None,pdh_warm:false,last_adapters:None,last_gpu_perf:None,last_frequency:None,fallback_mhz:None}
     }
     pub fn sample(&mut self)->Snapshot{
         let now=Instant::now();
         let slow=self.last_slow.map_or(true,|t|now.duration_since(t)>=Duration::from_secs(60));
         let battery_due=self.last_battery.map_or(true,|t|now.duration_since(t)>=Duration::from_secs(5));
-        if slow{
-            if self.last_slow.is_some(){
+        if self.last_adapters.is_none_or(|t|now.duration_since(t)>=Duration::from_secs(300)){
+            if self.last_adapters.is_some(){
                 self.adapters=dxgi::adapters();
                 // Retry counter discovery after hardware changes and missing providers.
                 self.query=Query::new();
                 self.counters=self.query.as_ref().map(Counters::new).unwrap_or_default();
                 self.pdh_warm=false;
+                self.last_gpu_perf=None;
             }
+            self.last_adapters=Some(now);
+        }
+        if self.last_gpu_perf.is_none_or(|t|now.duration_since(t)>=Duration::from_secs(10)){
+            for gpu in &mut self.adapters{gpu_perf::sample(gpu);} self.last_gpu_perf=Some(now);
+        }
+        if slow{
             self.snapshot.batteries=battery::packs();
             self.snapshot.disk_space=disk_space();
             self.last_slow=Some(now);
@@ -79,7 +100,7 @@ impl Monitor {
         if battery_due{
             match super::battery(){
                 Ok(Some(b))=>{
-                    self.snapshot.battery_present=Some(true);
+                    self.snapshot.battery_present=b.present.or_else(||(!self.snapshot.batteries.is_empty()).then_some(true));
                     self.snapshot.battery_charge=b.charge_percent;
                     self.snapshot.on_ac=b.on_ac;self.snapshot.charging=b.charging;
                     self.snapshot.remaining_seconds=b.remaining_seconds;
@@ -134,6 +155,12 @@ impl Monitor {
                 g.usage=utilization.get(&g.id).copied();g.dedicated_used=memory.get(&g.id).copied();
             }
         }
+        if self.snapshot.cpu_mhz.is_none(){
+            if self.last_frequency.is_none_or(|t|now.duration_since(t)>=Duration::from_secs(5)){
+                self.fallback_mhz=native_frequency();self.last_frequency=Some(now);
+            }
+            self.snapshot.cpu_mhz=self.fallback_mhz;
+        }
         self.snapshot.clone()
     }
 }
@@ -148,8 +175,17 @@ mod tests{
         std::thread::sleep(Duration::from_millis(1100));
         let s=monitor.sample();
         assert!(s.memory.is_some(),"GlobalMemoryStatusEx failed");
+        // Independent Win32 total-memory reading (usage can change between calls).
+        if let Some((_,total))=s.memory{assert_eq!(total,super::memory().unwrap().total_bytes);}
         if let Some(cpu)=s.cpu{assert!((0.0..=100.0).contains(&cpu));}
         if let Some((used,total))=s.memory{assert!(used<=total&&total>0);}
-        for gpu in s.gpus{if let Some(v)=gpu.usage{assert!((0.0..=100.0).contains(&v));}}
+        for gpu in s.gpus{if let Some(v)=gpu.usage{assert!((0.0..=100.0).contains(&v));}if let Some(v)=gpu.temperature_c{assert!((0.1..=150.0).contains(&v));}}
+    }
+
+    #[test]#[ignore="Manual local-only hardware diagnostics; no files or network"]
+    fn hardware_diagnostics(){let mut m=Monitor::new();m.sample();std::thread::sleep(Duration::from_secs(2));let s=m.sample();
+        println!("CPU={:?}% clock={:?} MHz cores={} memory={:?} disk={:?} read={:?} write={:?} down={:?} up={:?} uptime={}s",s.cpu,s.cpu_mhz,s.cores.len(),s.memory,s.disk_space,s.disk_read,s.disk_write,s.net_down,s.net_up,s.uptime_seconds);
+        println!("Battery presence={:?}, charge={:?}, health={:?}, packs={:?}",s.battery_present,s.battery_charge,s.health(),s.batteries);
+        for (i,g) in s.gpus.iter().enumerate(){println!("Adapter {i}: utilization={:?}% dedicated={:?}/{:?} temp={:?}C engine0={:?}MHz power={:?}%",g.usage,g.dedicated_used,g.dedicated_total,g.temperature_c,g.engine_mhz,g.power_percent);}
     }
 }

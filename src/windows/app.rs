@@ -1,6 +1,6 @@
 //! Tray lifecycle, background sampling and native floating window.
-use super::{monitor::Monitor,render::{self,Grid},settings::Preferences,startup,winui::*};
-use crate::telemetry::{self,Layout,Metric,Snapshot,Style,Widget};
+use super::{monitor::Monitor,render::{self,Grid},settings::Preferences,settings_ui,startup,winui::*};
+use crate::telemetry::{self,History,Hotkey,Layout,Metric,OverlayConfig,Snapshot,Style,Widget};
 use std::{cell::RefCell,ptr::null,sync::{Arc,Mutex,mpsc::{self,Sender,Receiver,RecvTimeoutError}},thread,time::Duration};
 
 const TRAY:u32=WM_APP+1;
@@ -10,6 +10,9 @@ const RINGS:u32=10;
 const BARS:u32=11;
 const HORIZONTAL:u32=12;
 const VERTICAL:u32=13;
+const HISTORY:u32=14;
+const REFRESH_BASE:u32=60;
+const REFRESH:[u64;3]=[1,2,5];
 const TOP:u32=20;
 const CLICK:u32=21;
 const FULLSCREEN:u32=22;
@@ -19,18 +22,20 @@ const MOVE_RESET:u32=41;
 const DETAILS:u32=50;
 const BATTERY:u32=51;
 const ABOUT:u32=52;
+const SETTINGS:u32=53;
 const EXIT:u32=99;
 const METRIC_BASE:u32=100;
 const GPU_BASE:u32=200;
 const OPACITIES:[u8;4]=[128,179,235,255];
 
-enum WorkerCommand{Visible(bool),Reset,Stop}
+enum WorkerCommand{Visible(bool),Refresh(u64),Reset,Stop}
+type SharedSample=Arc<Mutex<(u64,Snapshot)>>;
 struct Worker{tx:Sender<WorkerCommand>,join:Option<thread::JoinHandle<()>>}
 impl Worker{
-    fn start(hwnd:H,snapshot:Arc<Mutex<Snapshot>>,visible:bool)->Self{
+    fn start(hwnd:H,snapshot:SharedSample,visible:bool,refresh:u64)->Self{
         let(tx,rx)=mpsc::channel();
         let hwnd=hwnd as usize;
-        let join=thread::spawn(move||worker_loop(hwnd,rx,snapshot,visible));
+        let join=thread::spawn(move||worker_loop(hwnd,rx,snapshot,visible,refresh));
         Self{tx,join:Some(join)}
     }
     fn send(&self,cmd:WorkerCommand){let _=self.tx.send(cmd);}
@@ -41,17 +46,18 @@ impl Drop for Worker{
         if let Some(t)=self.join.take(){let _=t.join();}
     }
 }
-fn worker_loop(hwnd:usize,rx:Receiver<WorkerCommand>,shared:Arc<Mutex<Snapshot>>,mut visible:bool){
+fn worker_loop(hwnd:usize,rx:Receiver<WorkerCommand>,shared:SharedSample,mut visible:bool,mut refresh:u64){
     let mut monitor=Monitor::new();
     loop{
         let data=monitor.sample();
-        if let Ok(mut lock)=shared.lock(){*lock=data;}
+        if let Ok(mut lock)=shared.lock(){lock.0=lock.0.wrapping_add(1);lock.1=data;}
         // No Win32 pointers cross threads except this opaque HWND.
         unsafe{PostMessageW(hwnd as H,SAMPLE,0,0);}
-        let wait=Duration::from_secs(if visible{1}else{6});
+        let wait=Duration::from_secs(if visible{refresh}else{6});
         match rx.recv_timeout(wait){
             Ok(WorkerCommand::Stop)|Err(RecvTimeoutError::Disconnected)=>break,
             Ok(WorkerCommand::Visible(v))=>visible=v,
+            Ok(WorkerCommand::Refresh(v))=>refresh=v,
             Ok(WorkerCommand::Reset)=>monitor=Monitor::new(),
             Err(RecvTimeoutError::Timeout)=>(),
         }
@@ -60,14 +66,23 @@ fn worker_loop(hwnd:usize,rx:Receiver<WorkerCommand>,shared:Arc<Mutex<Snapshot>>
 
 struct App{
     hwnd:H,icon:H,owned_icon:bool,taskbar_created:u32,tray_ready:bool,hotkey:bool,
-    preferences:Preferences,snapshot:Arc<Mutex<Snapshot>>,worker:Option<Worker>,
+    preferences:Preferences,snapshot:SharedSample,worker:Option<Worker>,
+    history:History,last_sample:u64,
     widgets:Vec<Widget>,grid:Grid,scale:f32,shown:bool,full_hidden:bool,
 }
 
 thread_local!{static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 
 impl App{
-    fn snapshot(&self)->Snapshot{self.snapshot.lock().map(|s|s.clone()).unwrap_or_default()}
+    fn snapshot(&self)->Snapshot{self.snapshot.lock().map(|s|s.1.clone()).unwrap_or_default()}
+    fn record_sample(&mut self){
+        if let Ok(sample)=self.snapshot.lock(){
+            if sample.0!=self.last_sample{
+                self.last_sample=sample.0;
+                if self.shown{self.history.push(&sample.1,&self.preferences.overlay);}
+            }
+        }
+    }
     fn update_widgets(&mut self){
         self.widgets=telemetry::widgets(&self.snapshot(),&self.preferences.overlay);
     }
@@ -93,9 +108,31 @@ impl App{
                 SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_FRAMECHANGED);
         }
     }
+    fn apply_config(&mut self,mut cfg:OverlayConfig){
+        let previous=&self.preferences.overlay;
+        if cfg.hotkey!=previous.hotkey{
+            if self.hotkey{unsafe{UnregisterHotKey(self.hwnd,1);}self.hotkey=false;}
+            if cfg.hotkey!=Hotkey::Disabled{
+                self.hotkey=register_hotkey(self.hwnd,cfg.hotkey);
+                if !self.hotkey{
+                    cfg.hotkey=previous.hotkey;self.hotkey=register_hotkey(self.hwnd,cfg.hotkey);
+                    dialog(self.hwnd,"Pulse","Windows could not register that shortcut. It may be in use or unavailable. The previous shortcut preference was retained.");
+                }
+            }
+        }
+        if cfg.gpu_index!=previous.gpu_index{self.history.clear_gpu();}
+        if cfg.refresh_seconds!=previous.refresh_seconds{
+            self.history.clear();if let Some(w)=&self.worker{w.send(WorkerCommand::Refresh(cfg.refresh_seconds));}
+        }
+        if !self.hotkey&&!self.tray_ready{cfg.click_through=false;}
+        self.preferences.overlay=cfg;
+        self.apply_style();self.update_widgets();self.resize(None,false);self.tick();self.remember_position();self.redraw();
+        settings_ui::sync(&self.preferences.overlay);
+    }
     fn update_visibility(&mut self){
         let want=(!self.preferences.hidden&&!self.full_hidden)||(!self.tray_ready&&!self.hotkey);
         if self.shown!=want{
+            self.history.clear();
             unsafe{ShowWindow(self.hwnd,if want{SW_SHOWNOACTIVATE}else{SW_HIDE});}
             self.shown=want;
             if let Some(w)=&self.worker{w.send(WorkerCommand::Visible(want));}
@@ -107,9 +144,9 @@ impl App{
             let mut rect=Rect::default();GetWindowRect(self.hwnd,&mut rect);
             let monitor=if let Some(p)=position{MonitorFromPoint(p,2)}else{MonitorFromWindow(self.hwnd,2)};
             let work=monitor_info(monitor).map(|m|m.work).unwrap_or(Rect{left:0,top:0,right:1280,bottom:720});
-            self.scale=(GetDpiForWindow(self.hwnd).max(96) as f32/96.0).max(1.0);
             let cfg=&self.preferences.overlay;
-            self.grid=render::grid(self.widgets.len(),cfg.style,cfg.layout,work.width() as f32/self.scale,work.height() as f32/self.scale);
+            self.scale=(GetDpiForWindow(self.hwnd).max(96) as f32/96.0)*(cfg.scale_percent as f32/100.0);
+            self.grid=render::grid_config(&self.widgets,cfg,work.width() as f32/self.scale,work.height() as f32/self.scale);
             let width=(self.grid.width*self.scale).ceil() as i32;
             let height=(self.grid.height*self.scale).ceil() as i32;
             let mut x=position.map_or(rect.left,|p|p.x);
@@ -172,9 +209,17 @@ impl App{
             if !style.is_null(){
                 item(style,RINGS,"Circular gauges",cfg.style==Style::Rings,false);
                 item(style,BARS,"Segmented bars",cfg.style==Style::Bars,false);
+                item(style,HISTORY,"Live history",cfg.style==Style::History,false);
                 sep(style);item(style,HORIZONTAL,"Horizontal layout",cfg.layout==Layout::Horizontal,false);
                 item(style,VERTICAL,"Vertical layout",cfg.layout==Layout::Vertical,false);
                 submenu(menu,style,"Display style");
+            }
+            let refresh=CreatePopupMenu();
+            if !refresh.is_null(){
+                for (i,seconds) in REFRESH.into_iter().enumerate(){
+                    item(refresh,REFRESH_BASE+i as u32,&format!("Every {seconds} s"),cfg.refresh_seconds==seconds,false);
+                }
+                submenu(menu,refresh,"Sampling interval");
             }
             let metrics=CreatePopupMenu();
             if !metrics.is_null(){
@@ -204,6 +249,7 @@ impl App{
             }
             item(menu,MOVE_RESET,"Reset position",false,false);
             sep(menu);
+            item(menu,SETTINGS,"Settings...",false,false);
             item(menu,DETAILS,"Hardware information",false,false);
             item(menu,BATTERY,"Battery information",false,snapshot.battery_present==Some(false));
             item(menu,STARTUP,"Start with Windows",startup::enabled(),false);
@@ -222,14 +268,24 @@ impl App{
         let mut layout_changed=false;
         match id {
             TOGGLE=>{self.toggle();return;}
-            EXIT=>{self.tray(false);unsafe{DestroyWindow(self.hwnd);}return;}
+            EXIT=>{settings_ui::close();self.tray(false);unsafe{DestroyWindow(self.hwnd);}return;}
+            SETTINGS=>{settings_ui::show(self.hwnd,&self.preferences.overlay,self.snapshot(),self.history.clone());return;}
             DETAILS=>{dialog(self.hwnd,"Hardware information",&hardware_details(&self.snapshot()));return;}
             BATTERY=>{dialog(self.hwnd,"Battery information",&battery_details(&self.snapshot()));return;}
-            ABOUT=>{dialog(self.hwnd,"Pulse","Pulse v0.1.0\nNative Windows system monitor\n\nLeft-click the tray icon or Ctrl+Alt+P to toggle the overlay.\nDrag the overlay or choose Reset position.\nUnsupported readings show N/A.\n\nNo telemetry or network connection.");return;}
+            ABOUT=>{let shortcut=match self.preferences.overlay.hotkey{Hotkey::CtrlAltP=>"Ctrl + Alt + P",Hotkey::CtrlShiftP=>"Ctrl + Shift + P",Hotkey::AltShiftP=>"Alt + Shift + P",Hotkey::Disabled=>"Disabled"};
+                dialog(self.hwnd,"Pulse",&format!("Pulse v{}\nNative Windows system monitor\n\nLeft-click the tray icon to toggle the overlay.\nShortcut: {shortcut} ({})\nDrag the overlay or choose Reset position.\nUnsupported readings show N/A.\n\nNo telemetry is sent outside your PC.",env!("CARGO_PKG_VERSION"),if self.hotkey{"registered"}else{"not registered"}));return;}
             STARTUP=>{if !startup::set(!startup::enabled()){dialog(self.hwnd,"Pulse","Could not update Windows startup settings.");}return;}
             MOVE_RESET=>{self.reset_position();self.remember_position();self.redraw();return;}
             RINGS=>{self.preferences.overlay.style=Style::Rings;layout_changed=true;}
             BARS=>{self.preferences.overlay.style=Style::Bars;layout_changed=true;}
+            HISTORY=>{self.preferences.overlay.style=Style::History;layout_changed=true;}
+            REFRESH_BASE..=62=>{
+                let seconds=REFRESH[(id-REFRESH_BASE) as usize];
+                if self.preferences.overlay.refresh_seconds!=seconds{
+                    self.preferences.overlay.refresh_seconds=seconds;self.history.clear();
+                    if let Some(worker)=&self.worker{worker.send(WorkerCommand::Refresh(seconds));}
+                }
+            }
             HORIZONTAL=>{self.preferences.overlay.layout=Layout::Horizontal;layout_changed=true;}
             VERTICAL=>{self.preferences.overlay.layout=Layout::Vertical;layout_changed=true;}
             TOP=>self.preferences.overlay.topmost=!self.preferences.overlay.topmost,
@@ -237,13 +293,13 @@ impl App{
             FULLSCREEN=>self.preferences.overlay.fullscreen_hide=!self.preferences.overlay.fullscreen_hide,
             OPACITY_BASE..=33=>self.preferences.overlay.opacity=OPACITIES[(id-OPACITY_BASE) as usize],
             METRIC_BASE..=108=>{let v=&mut self.preferences.overlay.visible[(id-METRIC_BASE) as usize];*v=!*v;layout_changed=true;}
-            GPU_BASE..=263=>{self.preferences.overlay.gpu_index=(id-GPU_BASE) as usize;layout_changed=true;}
+            GPU_BASE..=263=>{self.preferences.overlay.gpu_index=(id-GPU_BASE) as usize;self.history.clear_gpu();layout_changed=true;}
             _=>return,
         }
         self.apply_style();
         self.update_widgets();
         if layout_changed{self.resize(None,false);}
-        self.tick();self.remember_position();self.redraw();
+        self.tick();self.remember_position();self.redraw();settings_ui::sync(&self.preferences.overlay);
     }
 }
 
@@ -258,7 +314,7 @@ unsafe fn submenu(parent:H,child:H,label:&str){
 fn dialog(hwnd:H,title:&str,body:&str){unsafe{MessageBoxW(hwnd,wide(body).as_ptr(),wide(title).as_ptr(),0x40);}}
 fn val(v:Option<f64>,suffix:&str)->String{v.map_or_else(||"N/A".into(),|v|format!("{v:.1}{suffix}"))}
 fn hardware_details(s:&Snapshot)->String{
-    let mut text=format!("CPU: {}\nFrequency: {}\nLogical CPUs reported: {}\n",val(s.cpu,"%"),val(s.cpu_mhz," MHz"),s.cores.len());
+    let mut text=format!("CPU: {}\nFrequency: {}\nCPU package temperature: N/A\nLogical CPUs reported: {}\n",val(s.cpu,"%"),val(s.cpu_mhz," MHz"),s.cores.len());
     if !s.cores.is_empty(){
         for chunk in s.cores.chunks(4).take(12){
             for(n,v)in chunk{text.push_str(&format!("{n}: {v:.0}%   "));}text.push('\n');
@@ -266,8 +322,8 @@ fn hardware_details(s:&Snapshot)->String{
         if s.cores.len()>48{text.push_str("Additional logical CPUs omitted from this dialog.\n");}
     }
     for gpu in &s.gpus{
-        text.push_str(&format!("\n{}\nGPU usage: {}\nDedicated memory: {} / {} MiB\n",gpu.name,val(gpu.usage,"%"),
-            val(gpu.dedicated_used.map(|b|b as f64/1_048_576.0),""),val(gpu.dedicated_total.map(|b|b as f64/1_048_576.0),"")));
+        text.push_str(&format!("\n{}\nGPU usage: {}\nDedicated memory: {} / {} MiB\nTemperature: {}\nEngine 0 clock: {}\nMemory clock: {}\nDriver-reported power: {}\n",gpu.name,val(gpu.usage,"%"),
+            val(gpu.dedicated_used.map(|b|b as f64/1_048_576.0),""),val(gpu.dedicated_total.map(|b|b as f64/1_048_576.0),""),val(gpu.temperature_c," °C"),val(gpu.engine_mhz," MHz"),val(gpu.memory_mhz," MHz"),val(gpu.power_percent,"%")));
     }
     text.push_str(&format!("\nDisk read: {}\nDisk write: {}\nNetwork download: {}\nNetwork upload: {}",
         telemetry::byte_rate(s.disk_read),telemetry::byte_rate(s.disk_write),telemetry::byte_rate(s.net_down),telemetry::byte_rate(s.net_up)));
@@ -298,11 +354,13 @@ unsafe extern "system" fn window_proc(hwnd:H,msg:u32,w:usize,l:isize)->LResult{
         if app.hwnd!=hwnd{return None;}
         if msg==app.taskbar_created&&msg!=0{app.tray(false);app.tray(true);app.update_visibility();return Some(0);}
         match msg {
-            WM_PAINT=>{render::paint(hwnd,&app.widgets,app.preferences.overlay.style,app.grid,app.scale);Some(0)}
+            WM_PAINT=>{render::paint(hwnd,&app.widgets,&app.preferences.overlay,app.grid,app.scale,&app.history);Some(0)}
+            settings_ui::APPLY=>{if let Some(cfg)=settings_ui::draft(){app.apply_config(cfg);}Some(0)}
+            settings_ui::BATTERY=>{dialog(settings_ui::window().unwrap_or(hwnd),"Battery information",&battery_details(&app.snapshot()));Some(0)}
             SAMPLE=>{
-                let before=app.widgets.len();app.update_widgets();
+                let before=app.widgets.len();app.record_sample();app.update_widgets();
                 if before!=app.widgets.len(){app.resize(None,false);}
-                if app.shown{app.redraw();}Some(0)
+                if app.shown{app.redraw();}if settings_ui::window().is_some(){settings_ui::sample(app.snapshot(),&app.history);}Some(0)
             }
             TRAY=>{match l as u32{
                 WM_LBUTTONUP=>app.toggle(),
@@ -310,6 +368,8 @@ unsafe extern "system" fn window_proc(hwnd:H,msg:u32,w:usize,l:isize)->LResult{
                 _=>(),
             }app.redraw();Some(0)}
             WM_CONTEXTMENU|WM_RBUTTONUP|WM_NCRBUTTONUP=>{app.menu();app.redraw();Some(0)}
+            // Standard command dispatch (menu IDs are validated by command()).
+            0x111=>{app.command((w&0xffff) as u32);Some(0)}
             WM_HOTKEY=>{app.toggle();Some(0)}
             WM_NCHITTEST=>Some(if app.preferences.overlay.click_through{HTTRANSPARENT}else{HTCAPTION}),
             WM_CLOSE=>{app.preferences.hidden=true;app.update_visibility();app.preferences.save();Some(0)}
@@ -321,7 +381,7 @@ unsafe extern "system" fn window_proc(hwnd:H,msg:u32,w:usize,l:isize)->LResult{
                 app.redraw();Some(0)
             }
             WM_POWERBROADCAST=>{
-                if w==7||w==18{if let Some(worker)=&app.worker{worker.send(WorkerCommand::Reset);}}
+                if w==7||w==18{app.history.clear();if let Some(worker)=&app.worker{worker.send(WorkerCommand::Reset);}}
                 Some(1)
             }
             _=>None,
@@ -331,6 +391,8 @@ unsafe extern "system" fn window_proc(hwnd:H,msg:u32,w:usize,l:isize)->LResult{
 }
 
 fn make_icon(instance:H)->(H,bool){
+    let embedded=unsafe{LoadIconW(instance,101usize as *const u16)};
+    if !embedded.is_null(){return (embedded,false);}
     // Original 32px Pulse motif: navy field with an angular cyan heartbeat trace.
     let mut pixels=[0u8;32*32*4];let and=[0u8;32*4];
     let points=[(3,17),(10,17),(13,9),(17,23),(21,13),(24,17),(29,17)];
@@ -349,6 +411,10 @@ fn make_icon(instance:H)->(H,bool){
         let icon=CreateIcon(instance,32,32,1,32,and.as_ptr(),pixels.as_ptr());
         if icon.is_null(){(LoadIconW(NULL,32512usize as *const u16),false)}else{(icon,true)}
     }
+}
+
+fn register_hotkey(hwnd:H,hotkey:Hotkey)->bool{
+    hotkey.modifiers().is_some_and(|mods|unsafe{RegisterHotKey(hwnd,1,0x4000|mods,0x50)!=0})
 }
 
 pub fn run(){
@@ -371,22 +437,23 @@ pub fn run(){
         let hwnd=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,class.as_ptr(),wide("Pulse").as_ptr(),WS_POPUP,
             pos.x,pos.y,360,172,NULL,NULL,instance,NULL);
         if hwnd.is_null(){if owned_icon{DestroyIcon(icon);}CloseHandle(mutex);dialog(NULL,"Pulse","Could not open the overlay window.");return;}
-        let snapshot=Arc::new(Mutex::new(Snapshot::default()));
+        let snapshot=Arc::new(Mutex::new((0,Snapshot::default())));
+        let hotkey=register_hotkey(hwnd,preferences.overlay.hotkey);
         let mut app=App{hwnd,icon,owned_icon,taskbar_created:RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
-            tray_ready:false,hotkey:RegisterHotKey(hwnd,1,0x4003,0x50)!=0,
-            preferences,snapshot,worker:None,widgets:Vec::new(),
+            tray_ready:false,hotkey,
+            preferences,snapshot,worker:None,widgets:Vec::new(),history:History::default(),last_sample:0,
             grid:render::grid(1,Style::Rings,Layout::Horizontal,900.0,700.0),scale:1.0,shown:false,full_hidden:false};
         app.update_widgets();app.resize(Some(pos),false);
         if app.preferences.position.is_none(){app.reset_position();}
         app.tray(true);
         if !app.tray_ready&&!app.hotkey{app.preferences.overlay.click_through=false;}
         app.apply_style();app.update_visibility();
-        app.worker=Some(Worker::start(hwnd,Arc::clone(&app.snapshot),app.shown));
+        app.worker=Some(Worker::start(hwnd,Arc::clone(&app.snapshot),app.shown,app.preferences.overlay.refresh_seconds));
         APP.with(|s|*s.borrow_mut()=Some(app));
         InvalidateRect(hwnd,null(),0);
         SetTimer(hwnd,1,1000,NULL);
         let mut msg:Msg=std::mem::zeroed();
-        while GetMessageW(&mut msg,NULL,0,0)>0{TranslateMessage(&msg);DispatchMessageW(&msg);}
+        while GetMessageW(&mut msg,NULL,0,0)>0{if settings_ui::window().is_some_and(|settings|IsDialogMessageW(settings,&mut msg)!=0){continue;}TranslateMessage(&msg);DispatchMessageW(&msg);}
         APP.with(|s|{
             if let Some(mut app)=s.borrow_mut().take(){
                 app.worker.take();

@@ -86,6 +86,7 @@ pub const TPM_RIGHTBUTTON:u32=2;
 extern "system" {
     pub fn SetProcessDpiAwarenessContext(value:isize)->i32;
     pub fn GetDpiForWindow(hwnd:H)->u32;
+    pub fn GetDpiForSystem()->u32;
     pub fn RegisterClassW(wc:*const WndClass)->u16;
     pub fn CreateWindowExW(ex:u32,class:*const u16,name:*const u16,style:u32,x:i32,y:i32,w:i32,h:i32,parent:H,menu:H,instance:H,param:H)->H;
     pub fn DefWindowProcW(hwnd:H,msg:u32,w:usize,l:isize)->LResult;
@@ -102,6 +103,9 @@ extern "system" {
     pub fn DispatchMessageW(msg:*const Msg)->LResult;
     pub fn PostQuitMessage(code:i32);
     pub fn PostMessageW(hwnd:H,msg:u32,w:usize,l:isize)->i32;
+    pub fn SendMessageW(hwnd:H,msg:u32,w:usize,l:isize)->isize;
+    pub fn GetDlgItem(hwnd:H,id:i32)->H;
+    pub fn IsDialogMessageW(hwnd:H,msg:*mut Msg)->i32;
     pub fn InvalidateRect(hwnd:H,rect:*const Rect,erase:i32)->i32;
     pub fn BeginPaint(hwnd:H,ps:*mut Paint)->H;
     pub fn EndPaint(hwnd:H,ps:*const Paint)->i32;
@@ -127,6 +131,7 @@ extern "system" {
     pub fn TrackPopupMenu(menu:H,flags:u32,x:i32,y:i32,reserved:i32,hwnd:H,rect:*const Rect)->u32;
     pub fn DestroyMenu(menu:H)->i32;
     pub fn MessageBoxW(hwnd:H,text:*const u16,title:*const u16,flags:u32)->i32;
+    pub fn FillRect(dc:H,rect:*const Rect,brush:H)->i32;
 }
 #[link(name="shell32")]
 extern "system" {pub fn Shell_NotifyIconW(message:u32,data:*mut NotifyIcon)->i32;}
@@ -145,6 +150,12 @@ extern "system" {
     pub fn DeleteObject(object:H)->i32;
     pub fn DeleteDC(dc:H)->i32;
     pub fn BitBlt(dest:H,x:i32,y:i32,w:i32,h:i32,src:H,sx:i32,sy:i32,rop:u32)->i32;
+    pub fn CreateSolidBrush(color:u32)->H;
+    pub fn SetTextColor(dc:H,color:u32)->u32;
+    pub fn SetBkColor(dc:H,color:u32)->u32;
+    pub fn SetBkMode(dc:H,mode:i32)->i32;
+    pub fn GetStockObject(index:i32)->H;
+    pub fn CreateFontW(height:i32,width:i32,escapement:i32,orientation:i32,weight:i32,italic:u32,underline:u32,strike:u32,charset:u32,out_precision:u32,clip_precision:u32,quality:u32,pitch:u32,face:*const u16)->H;
 }
 
 pub fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}

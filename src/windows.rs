@@ -56,6 +56,7 @@ pub struct MemoryReading {
 
 #[derive(Debug, Clone, Copy)]
 pub struct BatteryReading {
+    pub present: Option<bool>,
     pub charge_percent: Option<u8>,
     pub on_ac: Option<bool>,
     pub charging: Option<bool>,
@@ -105,6 +106,7 @@ pub fn battery() -> io::Result<Option<BatteryReading>> {
         return Ok(None);
     }
     Ok(Some(BatteryReading {
+        present:(status.battery_flag!=255).then_some(true),
         charge_percent: (status.battery_life_percent <= 100).then_some(status.battery_life_percent),
         on_ac: match status.ac_line_status {
             0 => Some(false),
@@ -119,10 +121,12 @@ pub fn battery() -> io::Result<Option<BatteryReading>> {
 pub mod monitor;
 mod battery;
 mod dxgi;
+mod gpu_perf;
 mod pdh;
 mod winui;
 mod render;
 mod settings;
+mod settings_ui;
 mod startup;
 mod app;
 

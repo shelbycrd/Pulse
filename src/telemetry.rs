@@ -1,7 +1,7 @@
 //! Measurements and view models shared by the Windows backend and UI.
 //! Missing measurements are always represented by None, never fabricated zeros.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use crate::battery_health;
 
 #[derive(Debug, Clone, Default)]
@@ -11,6 +11,10 @@ pub struct Gpu {
     pub usage: Option<f64>,
     pub dedicated_used: Option<u64>,
     pub dedicated_total: Option<u64>,
+    pub temperature_c: Option<f64>,
+    pub engine_mhz: Option<f64>,
+    pub memory_mhz: Option<f64>,
+    pub power_percent: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -88,10 +92,23 @@ impl Metric {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Style { Rings, Bars }
+pub enum Style { Rings, Bars, History }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout { Horizontal, Vertical }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Theme { Cyan, Violet, Emerald, Amber }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Font { Segoe, Cascadia, Consolas }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hotkey { CtrlAltP, CtrlShiftP, AltShiftP, Disabled }
+impl Hotkey {
+    pub fn modifiers(self) -> Option<u32> { match self { Self::CtrlAltP=>Some(3), Self::CtrlShiftP=>Some(6), Self::AltShiftP=>Some(5), Self::Disabled=>None } }
+}
+impl Style {
+    pub const ALL:[Self;3]=[Self::Rings,Self::Bars,Self::History];
+}
 
 #[derive(Debug, Clone)]
 pub struct OverlayConfig {
@@ -103,6 +120,15 @@ pub struct OverlayConfig {
     pub opacity: u8,
     pub gpu_index: usize,
     pub fullscreen_hide: bool,
+    pub refresh_seconds: u64,
+    pub order: [Metric;9],
+    pub colors: [u8;9], // 0 = automatic; 1..=4 = fixed accents
+    pub indicators: [Option<Style>;9],
+    pub theme: Theme,
+    pub font: Font,
+    pub scale_percent: u16,
+    pub spacing: u16,
+    pub hotkey: Hotkey,
 }
 
 impl Default for OverlayConfig {
@@ -111,7 +137,8 @@ impl Default for OverlayConfig {
             style: Style::Rings, layout: Layout::Horizontal,
             visible: [true, true, true, true, true, true, false, false, false],
             topmost: true, click_through: false, opacity: 235, gpu_index: 0,
-            fullscreen_hide: false,
+            fullscreen_hide: false, refresh_seconds: 1, order: Metric::ALL, colors:[0;9], indicators:[None;9],
+            theme:Theme::Cyan,font:Font::Segoe,scale_percent:100,spacing:4,hotkey:Hotkey::CtrlAltP,
         }
     }
 }
@@ -122,6 +149,35 @@ pub struct Widget {
     pub value: String,
     pub sub: String,
     pub progress: Option<f64>,
+    pub color: u8,
+    pub style: Style,
+}
+
+pub const HISTORY_CAPACITY: usize = 60;
+
+/// Recent samples for percent-based metrics, with gaps for missing measurements.
+#[derive(Default,Clone)]
+pub struct History {
+    values: [VecDeque<Option<f64>>; 9],
+}
+
+impl History {
+    pub fn push(&mut self, snapshot: &Snapshot, cfg: &OverlayConfig) {
+        let gpu=snapshot.gpus.get(cfg.gpu_index).or_else(||snapshot.gpus.first());
+        let sample = [snapshot.cpu,gpu.and_then(|g|g.usage),ratio(snapshot.memory),
+            ratio(gpu.and_then(|g|Some((g.dedicated_used?,g.dedicated_total?)))),
+            snapshot.battery_charge.map(f64::from),snapshot.health(),ratio(snapshot.disk_space),None,None];
+        for (series, value) in self.values.iter_mut().zip(sample) {
+            if series.len() == HISTORY_CAPACITY { series.pop_front(); }
+            series.push_back(value.filter(|v|v.is_finite()).map(|v|v.clamp(0.0,100.0)));
+        }
+    }
+    pub fn series(&self, metric: Metric) -> &VecDeque<Option<f64>> { &self.values[metric as usize] }
+    pub fn clear(&mut self) { self.values.iter_mut().for_each(VecDeque::clear); }
+    pub fn clear_gpu(&mut self) {
+        self.values[Metric::Gpu as usize].clear();
+        self.values[Metric::Vram as usize].clear();
+    }
 }
 
 fn percent(value: Option<f64>) -> String {
@@ -149,7 +205,7 @@ fn elapsed(v: u64) -> String {
 }
 pub fn widgets(s: &Snapshot, cfg: &OverlayConfig) -> Vec<Widget> {
     let gpu = s.gpus.get(cfg.gpu_index).or_else(|| s.gpus.first());
-    Metric::ALL.into_iter().filter(|m| {
+    cfg.order.into_iter().filter(|m| {
         cfg.visible[*m as usize] && !(m.is_battery() && s.battery_present == Some(false))
     }).map(|metric| {
         let (p, value, sub) = match metric {
@@ -158,7 +214,9 @@ pub fn widgets(s: &Snapshot, cfg: &OverlayConfig) -> Vec<Widget> {
                 |mhz| format!("{:.2} GHz", mhz / 1000.0))),
             Metric::Gpu => {
                 let p = gpu.and_then(|g| g.usage);
-                (p, percent(p), gpu.map_or_else(|| "Unavailable".into(), |g| g.name.clone()))
+                (p, percent(p), gpu.map_or_else(|| "Unavailable".into(), |g| {
+                    match (g.temperature_c,g.engine_mhz){(Some(t),Some(f))=>format!("{t:.0}°C | {f:.0} MHz"),(Some(t),None)=>format!("{t:.0}°C"),(None,Some(f))=>format!("{f:.0} MHz (engine 0)"),_=>g.name.clone()}
+                }))
             }
             Metric::Ram => { let p=ratio(s.memory); (p, percent(p), pair(s.memory)) }
             Metric::Vram => {
@@ -193,7 +251,7 @@ pub fn widgets(s: &Snapshot, cfg: &OverlayConfig) -> Vec<Widget> {
             Metric::Network => (None,byte_rate(s.net_down),format!("Up {}",byte_rate(s.net_up))),
             Metric::Uptime => (None,elapsed(s.uptime_seconds),"System uptime".into()),
         };
-        Widget { metric, value, sub, progress: p.filter(|v| v.is_finite()).map(|v| v.clamp(0.0,100.0)) }
+        Widget { metric, value, sub, progress: p.filter(|v| v.is_finite()).map(|v| v.clamp(0.0,100.0)),color:cfg.colors[metric as usize],style:cfg.indicators[metric as usize].unwrap_or(cfg.style) }
     }).collect()
 }
 
@@ -229,6 +287,35 @@ pub fn gpu_utilization(instances: &[(String,f64)]) -> BTreeMap<(u32,u32),f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_is_bounded_and_retains_missing_values() {
+        let mut history = History::default();
+        let mut s = Snapshot::default();
+        let cfg = OverlayConfig::default();
+        for i in 0..65 { s.cpu = Some(i as f64); history.push(&s, &cfg); }
+        s.cpu = None;
+        history.push(&s, &cfg);
+        let cpu = history.series(Metric::Cpu);
+        assert_eq!(cpu.len(), HISTORY_CAPACITY);
+        assert_eq!(cpu.front(), Some(&Some(6.0)));
+        assert_eq!(cpu.back(), Some(&None));
+        history.clear_gpu();
+        assert!(history.series(Metric::Gpu).is_empty());
+        assert_eq!(history.series(Metric::Cpu).len(), HISTORY_CAPACITY);
+        history.clear();
+        assert!(history.series(Metric::Cpu).is_empty());
+    }
+
+    #[test]
+    fn metric_customization_is_independent_of_position() {
+        let mut cfg=OverlayConfig::default();
+        cfg.order.swap(0,2); cfg.colors[Metric::Ram as usize]=3;
+        cfg.indicators[Metric::Ram as usize]=Some(Style::History);
+        let w=widgets(&Snapshot::default(),&cfg);
+        assert_eq!(w[0].metric,Metric::Ram); assert_eq!(w[0].color,3); assert_eq!(w[0].style,Style::History);
+        assert_eq!(w[2].metric,Metric::Cpu); assert_eq!(w[2].color,0);
+    }
 
     #[test]
     fn gpu_groups_processes_without_adding_distinct_engines() {
