@@ -41,6 +41,8 @@ pub fn battery_health(design: u64, full_charge: u64) -> Option<f64> {
     Some(full_charge as f64 / design as f64 * 100.0)
 }
 
+pub mod telemetry;
+
 #[cfg(windows)]
 pub mod windows;
 

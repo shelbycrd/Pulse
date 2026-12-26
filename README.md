@@ -2,14 +2,17 @@
 
 Your system's heartbeat, at a glance.
 
-Pulse is a lightweight, native Windows system-monitoring utility in development, written in Rust. Its goal is to display CPU, GPU, memory, and battery information in a customizable floating overlay controlled from the system tray.
+A lightweight, native Windows system monitor written in Rust. Pulse displays live hardware telemetry in a floating, tray-controlled HUD with circular gauges or segmented bars.
 
-## Status
+- CPU utilization, logical CPU readings, frequency and RAM
+- GPU utilization and dedicated VRAM across detected graphics adapters
+- Disk activity, Windows-volume capacity, network throughput and uptime
+- Battery charge, design/full-charge capacity, health, voltage, power flow and cycle count when supported
+- Draggable, DPI-aware overlay with optional click-through, topmost, opacity and fullscreen hiding
+- Tray controls and Ctrl+Alt+P visibility shortcut
 
-The initial monitoring foundation includes native Windows CPU usage, physical memory usage, and battery charge readings. Battery health calculations are implemented; live capacity collection, GPU monitoring, the tray, and the overlay are not yet implemented.
+Unsupported measurements display N/A. Pulse does not require a network connection or external monitoring service. Temperature, GPU clock/power sensors and advanced settings are not yet implemented.
 
-Planned overlay styles include horizontal bars and circular gauges with centered values and labels.
+## Run and build
 
-## Build
-
-See [build instructions](docs/build.md) to run the current diagnostic executable and tests.
+See [usage and build instructions](docs/build.md). Pulse is in active development; this is not a finalized public release.

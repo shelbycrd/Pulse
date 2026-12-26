@@ -115,3 +115,15 @@ pub fn battery() -> io::Result<Option<BatteryReading>> {
         remaining_seconds: (status.battery_life_time != u32::MAX).then_some(status.battery_life_time),
     }))
 }
+
+pub mod monitor;
+mod battery;
+mod dxgi;
+mod pdh;
+mod winui;
+mod render;
+mod settings;
+mod startup;
+mod app;
+
+pub use app::run;
