@@ -1,0 +1,12 @@
+[package]
+name = "pulse"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight, customizable Windows system monitoring"
+repository = "https://github.com/shelbycrd/Pulse"
+publish = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
