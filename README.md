@@ -2,17 +2,15 @@
 
 Your system's heartbeat, at a glance.
 
-A lightweight, native Windows system monitor written in Rust. Pulse displays live hardware telemetry in a floating, tray-controlled HUD with circular gauges or segmented bars.
+Pulse is a lightweight, native Rust system monitor for Windows 10/11 x64. It displays real-time hardware readings in a floating, tray-controlled HUD. No browser runtime, external Rust dependencies, monitoring service, or network connection required.
 
-- CPU utilization, logical CPU readings, frequency and RAM
-- GPU utilization and dedicated VRAM across detected graphics adapters
-- Disk activity, Windows-volume capacity, network throughput and uptime
-- Battery charge, design/full-charge capacity, health, voltage, power flow and cycle count when supported
-- Draggable, DPI-aware overlay with optional click-through, topmost, opacity and fullscreen hiding
-- Tray controls and Ctrl+Alt+P visibility shortcut
+- CPU, RAM, GPU/VRAM, disk, network, battery and uptime readings
+- Circular gauges, segmented bars and rolling history graphs
+- Native settings: live preview, themes, metrics, layout, scale, opacity, refresh rate and keyboard shortcut
+- Multiple graphics adapters, optional startup, fullscreen hiding and click-through
 
-Unsupported measurements display N/A. Pulse does not require a network connection or external monitoring service. Temperature, GPU clock/power sensors and advanced settings are not yet implemented.
+Unsupported measurements display N/A. Sensor availability depends on Windows and hardware drivers.
 
-## Run and build
+## Getting started
 
-See [usage and build instructions](docs/build.md). Pulse is in active development; this is not a finalized public release.
+See [usage and build instructions](docs/build.md) for controls, requirements, limitations and portable packaging. Pulse is in development toward v0.1.0; no formal release has been published.

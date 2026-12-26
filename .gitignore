@@ -1,5 +1,6 @@
 # Rust build products
 /target/
+/dist/
 **/*.rs.bk
 *.pdb
 *.exe
@@ -52,6 +53,9 @@ GEMINI.md
 *.local.*
 /docs/*
 !/docs/build.md
+/docs/internal/
+overlay.conf
+pulse-settings*.conf
 
 # Editor and OS files
 .idea/
