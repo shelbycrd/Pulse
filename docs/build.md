@@ -50,3 +50,5 @@ cargo test --locked hardware_diagnostics -- --ignored --nocapture
 ```
 
 The diagnostic prints hardware readings to the local console. Review them before sharing.
+
+When reporting an issue, include your Windows version, Pulse build version, affected metric or control, and steps to reproduce it. Remove personal information from any screenshots or diagnostic output before sharing.
